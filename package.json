@@ -1,0 +1,16 @@
+{
+  "name": "zalo-bot-247",
+  "version": "1.0.0",
+  "description": "Zalo personal bot using zca-js on Render Free",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "zca-js": "latest"
+  }
+}
