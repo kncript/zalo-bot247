@@ -112,6 +112,7 @@ async function startBot() {
     console.log("Dang nhap Zalo thanh cong.");
 
     api.listener.on("message", async (message) => {
+      console.log("MSG_THREAD:", message.threadId, "TYPE:", message.type);
       if (authBlocked) return;
 
       const msgId = message?.data?.msgId;
