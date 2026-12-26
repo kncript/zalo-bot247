@@ -3,7 +3,6 @@ const { Zalo, ThreadType } = require("zca-js");
 
 const PORT = process.env.PORT || 10000;
 const PREFIX = "!";
-const COOLDOWN_MS = 15000;
 const MAX_PER_HOUR = 20;
 const MAX_CONCURRENT_SENDS = 2;
 const MIN_GAP_MS = 600;
@@ -35,8 +34,7 @@ let lastSendAt = 0;
 // Chống trùng message tạm thời
 const seenMessages = new Map();
 
-// Cooldown & rate-limit theo từng người trong từng thread
-const userCooldown = new Map();
+// Rate-limit theo giờ cho từng người trong từng thread (đã bỏ cooldown)
 const userHourlyHits = new Map();
 
 function sleep(ms) {
@@ -144,11 +142,6 @@ function checkRateLimit(threadId, senderId) {
   const now = Date.now();
   const key = `${threadId}:${senderId}`;
 
-  const lastCd = userCooldown.get(key) || 0;
-  if (now - lastCd < COOLDOWN_MS) {
-    return false;
-  }
-
   const windowStart = now - 3600 * 1000;
   const hits = (userHourlyHits.get(key) || []).filter((t) => t > windowStart);
   if (hits.length >= MAX_PER_HOUR) {
@@ -158,7 +151,6 @@ function checkRateLimit(threadId, senderId) {
 
   hits.push(now);
   userHourlyHits.set(key, hits);
-  userCooldown.set(key, now);
   return true;
 }
 
@@ -184,7 +176,6 @@ async function replyToMessage(api, message, text) {
   const quote = buildQuote(message);
 
   return enqueueSend(async () => {
-    // Ưu tiên quote/reply đúng tin nhắn; fallback nếu bản zca-js dùng chữ ký khác
     try {
       if (typeof api.reply === "function") {
         return await api.reply(text, message, threadId, type);
