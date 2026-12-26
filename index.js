@@ -1,7 +1,4 @@
 const http = require("http");
-const fs = require("fs");
-const path = require("path");
-const os = require("os");
 const { Zalo, ThreadType, Reactions } = require("zca-js");
 
 const PORT = process.env.PORT || 10000;
@@ -9,6 +6,9 @@ const PREFIX = "!";
 const MAX_CONCURRENT_SENDS = 3;
 const MIN_GAP_MS = 100;
 const DEDUP_TTL_MS = 60000;
+const MENU_TTL_MS = 120000; // 2 phút để chọn số
+const SOUNDCLOUD_CLIENT_ID = process.env.SOUNDCLOUD_CLIENT_ID || "";
+const SOUNDCLOUD_STREAM_PROXY = process.env.SOUNDCLOUD_STREAM_PROXY || ""; // tùy chọn: https://.../stream?url=
 
 const ALLOWED_THREADS = (process.env.ALLOWED_THREADS || "")
   .split(",")
@@ -35,6 +35,9 @@ let lastSendAt = 0;
 
 // Chống trùng event msgId từ Zalo
 const seenMessages = new Map();
+
+// Phiên chọn bài theo từng người trong từng thread: `${threadId}:${senderId}` -> { expiresAt, items }
+const pendingMenus = new Map();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -195,68 +198,122 @@ async function replyToMessage(api, message, text) {
   });
 }
 
-async function searchSong(query) {
-  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&limit=1`;
+function formatDuration(ms) {
+  if (!ms || ms <= 0) return "?:??";
+  const totalSec = Math.floor(ms / 1000);
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}:${String(sec).padStart(2, "0")}`;
+}
+
+async function searchSoundCloud(query, limit = 5) {
+  if (!SOUNDCLOUD_CLIENT_ID) {
+    throw new Error("Thieu SOUNDCLOUD_CLIENT_ID tren Render");
+  }
+
+  const url =
+    `https://api-v2.soundcloud.com/search/tracks` +
+    `?q=${encodeURIComponent(query)}&limit=${limit}&client_id=${encodeURIComponent(SOUNDCLOUD_CLIENT_ID)}`;
+
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`Search HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`SC Search HTTP ${res.status}`);
+
   const data = await res.json();
-  const track = data?.results?.[0];
-  if (!track || !track.previewUrl) return null;
+  const tracks = Array.isArray(data?.collection) ? data.collection : [];
 
-  return {
-    title: track.trackName || query,
-    artist: track.artistName || "Unknown",
-    previewUrl: track.previewUrl,
-  };
+  return tracks.slice(0, limit).map((t) => {
+    const transcodings = t?.media?.transcodings || [];
+    const progressive = transcodings.find((x) => x?.format?.protocol === "progressive");
+    const chosen = progressive || transcodings[0] || null;
+
+    return {
+      title: t?.title || "Unknown",
+      artist: t?.user?.username || "Unknown",
+      durationMs: t?.duration || 0,
+      permalinkUrl: t?.permalink_url || "",
+      transcodingUrl: chosen?.url || "",
+    };
+  });
 }
 
-async function downloadToTemp(url, filename) {
+async function resolveStreamUrl(track) {
+  if (SOUNDCLOUD_STREAM_PROXY && track.permalinkUrl) {
+    return `${SOUNDCLOUD_STREAM_PROXY}${encodeURIComponent(track.permalinkUrl)}`;
+  }
+
+  if (!track.transcodingUrl || !SOUNDCLOUD_CLIENT_ID) {
+    return track.permalinkUrl;
+  }
+
+  const sep = track.transcodingUrl.includes("?") ? "&" : "?";
+  const url = `${track.transcodingUrl}${sep}client_id=${encodeURIComponent(SOUNDCLOUD_CLIENT_ID)}`;
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`Download HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  const filePath = path.join(os.tmpdir(), filename);
-  fs.writeFileSync(filePath, buf);
-  return filePath;
+  if (!res.ok) return track.permalinkUrl;
+
+  const data = await res.json();
+  return data?.url || track.permalinkUrl;
 }
 
-async function sendVoiceTrack(api, message, query) {
+async function sendSoundCloudMenu(api, message, query) {
+  const threadId = getThreadId(message);
+  const senderId = getSenderId(message);
+  const key = `${threadId}:${senderId}`;
+
+  const tracks = await searchSoundCloud(query, 5);
+  if (tracks.length === 0) {
+    return replyToMessage(api, message, `Khong tim thay tren SoundCloud: ${query}`);
+  }
+
+  pendingMenus.set(key, {
+    expiresAt: Date.now() + MENU_TTL_MS,
+    items: tracks,
+  });
+
+  const lines = [
+    `Ket qua SoundCloud cho "${query}":`,
+    ...tracks.map(
+      (t, i) => `${i + 1}. ${t.title} - ${t.artist} (${formatDuration(t.durationMs)})`
+    ),
+    "Nhan so (1-5) de phat (het han sau 2 phut).",
+  ];
+
+  return replyToMessage(api, message, lines.join("\n"));
+}
+
+async function playTrackBySelection(api, message, track) {
   if (authBlocked) return;
 
   const threadId = getThreadId(message);
   const type = getThreadType(message);
-  const song = await searchSong(query);
+  const streamUrl = await resolveStreamUrl(track);
 
-  if (!song) {
-    return replyToMessage(api, message, `Khong tim thay bai: ${query}`);
-  }
+  return enqueueSend(async () => {
+    if (typeof api.sendVoice === "function" && streamUrl) {
+      const candidates = [
+        { voiceUrl: streamUrl },
+        { url: streamUrl },
+        { audioUrl: streamUrl },
+      ];
 
-  const safeName = `zalo_voice_${Date.now()}_${Math.random().toString(36).slice(2)}.m4a`;
-  let filePath = null;
-
-  try {
-    filePath = await downloadToTemp(song.previewUrl, safeName);
-
-    return await enqueueSend(async () => {
-      if (typeof api.sendVoice === "function") {
-        return await api.sendVoice({ voicePath: filePath, ttl: 0 }, threadId, type);
+      for (const payload of candidates) {
+        try {
+          return await api.sendVoice(payload, threadId, type);
+        } catch (err) {
+          const msg = String(err?.message || err || "");
+          if (!msg.includes("Invalid URL")) throw err;
+        }
       }
-      if (typeof api.sendAudio === "function") {
-        return await api.sendAudio(filePath, threadId, type);
-      }
-      return await api.sendMessage(
-        {
-          msg: `${song.title} - ${song.artist}\n${song.previewUrl}`,
-          quote: buildQuote(message),
-        },
-        threadId,
-        type
-      );
-    });
-  } finally {
-    if (filePath && fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
     }
-  }
+
+    return api.sendMessage(
+      {
+        msg: `Dang phat: ${track.title} - ${track.artist}\n${track.permalinkUrl || streamUrl}`,
+        quote: buildQuote(message),
+      },
+      threadId,
+      type
+    );
+  });
 }
 
 function buildCommandReply(content) {
@@ -267,7 +324,7 @@ function buildCommandReply(content) {
       "Danh sach lenh:",
       "!ping - Kiem tra bot",
       "!help - Xem tro giup",
-      "!music <ten bai> - Tim nhac va gui ghi am",
+      "!music <ten bai> - Do SoundCloud & hien menu chon so",
       "!voice <ten bai> - Giong !music",
     ].join("\n");
   }
@@ -332,11 +389,37 @@ async function startBot() {
     if (isDuplicate(message)) return;
 
     const threadId = getThreadId(message);
+    const senderId = getSenderId(message);
     const content = getContent(message);
 
     console.log("MSG_THREAD:", threadId, "TYPE:", getThreadType(message));
 
     if (!isThreadAllowed(threadId)) return;
+
+    // 1. Nếu người dùng đang có menu chờ và nhắn đúng số (1..N) -> phát bài đó
+    const menuKey = `${threadId}:${senderId}`;
+    const menu = pendingMenus.get(menuKey);
+    if (menu && menu.expiresAt > Date.now() && /^[1-9]\d*$/.test(content)) {
+      const idx = Number(content) - 1;
+      if (idx >= 0 && idx < menu.items.length) {
+        pendingMenus.delete(menuKey);
+        const chosen = menu.items[idx];
+
+        reactToMessage(api, message, Reactions?.LIKE ?? "/-strong").catch((err) => {
+          console.error("Loi tha reaction:", err?.message || err);
+        });
+
+        playTrackBySelection(api, message, chosen).catch((err) => {
+          console.error("Loi phat nhac:", err?.message || err);
+          if (isAuthError(err)) {
+            authBlocked = true;
+            console.error("DUNG BOT KHAN CAP: Loi xac thuc khi phat nhac.");
+          }
+        });
+        return;
+      }
+    }
+
     if (!content.startsWith(PREFIX)) return;
 
     const trimmed = content.slice(PREFIX.length).trim();
@@ -353,12 +436,9 @@ async function startBot() {
         console.error("Loi tha reaction:", err?.message || err);
       });
 
-      sendVoiceTrack(api, message, query).catch((err) => {
-        console.error("Loi gui ghi am:", err?.message || err);
-        if (isAuthError(err)) {
-          authBlocked = true;
-          console.error("DUNG BOT KHAN CAP: Loi xac thuc khi gui ghi am.");
-        }
+      sendSoundCloudMenu(api, message, query).catch((err) => {
+        console.error("Loi tim SoundCloud:", err?.message || err);
+        replyToMessage(api, message, `Loi tim SoundCloud: ${err?.message || err}`).catch(() => {});
       });
       return;
     }
