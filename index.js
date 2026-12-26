@@ -3,9 +3,8 @@ const { Zalo, ThreadType } = require("zca-js");
 
 const PORT = process.env.PORT || 10000;
 const PREFIX = "!";
-const MAX_PER_HOUR = 20;
-const MAX_CONCURRENT_SENDS = 2;
-const MIN_GAP_MS = 600;
+const MAX_CONCURRENT_SENDS = 3; // tăng nhẹ để trả lời song song mượt hơn
+const MIN_GAP_MS = 100;         // giãn cách siêu nhỏ để tránh nghẽn socket (có thể đặt 0)
 const DEDUP_TTL_MS = 60000;
 
 const ALLOWED_THREADS = (process.env.ALLOWED_THREADS || "")
@@ -26,16 +25,13 @@ server.listen(PORT, () => {
 let apiRef = null;
 let authBlocked = false;
 
-// Hàng đợi gửi tin có giới hạn đồng thời (không khóa toàn cục 1 người/lúc)
+// Hàng đợi gửi tin song song
 const sendQueue = [];
 let activeSends = 0;
 let lastSendAt = 0;
 
-// Chống trùng message tạm thời
+// Chống trùng event msgId từ Zalo
 const seenMessages = new Map();
-
-// Rate-limit theo giờ cho từng người trong từng thread (đã bỏ cooldown)
-const userHourlyHits = new Map();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -136,22 +132,6 @@ function isDuplicate(message) {
 function isThreadAllowed(threadId) {
   if (ALLOWED_THREADS.length === 0) return true;
   return ALLOWED_THREADS.includes(String(threadId));
-}
-
-function checkRateLimit(threadId, senderId) {
-  const now = Date.now();
-  const key = `${threadId}:${senderId}`;
-
-  const windowStart = now - 3600 * 1000;
-  const hits = (userHourlyHits.get(key) || []).filter((t) => t > windowStart);
-  if (hits.length >= MAX_PER_HOUR) {
-    userHourlyHits.set(key, hits);
-    return false;
-  }
-
-  hits.push(now);
-  userHourlyHits.set(key, hits);
-  return true;
 }
 
 function buildQuote(message) {
@@ -264,7 +244,6 @@ async function startBot() {
     if (isDuplicate(message)) return;
 
     const threadId = getThreadId(message);
-    const senderId = getSenderId(message);
     const content = getContent(message);
 
     console.log("MSG_THREAD:", threadId, "TYPE:", getThreadType(message));
@@ -274,8 +253,6 @@ async function startBot() {
 
     const replyText = buildCommandReply(content);
     if (!replyText) return;
-
-    if (!checkRateLimit(threadId, senderId)) return;
 
     replyToMessage(api, message, replyText).catch((err) => {
       console.error("Loi gui tin:", err?.message || err);
