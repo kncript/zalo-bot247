@@ -294,6 +294,13 @@ async function playTrackBySelection(api, message, track) {
     streamUrl.startsWith("http") &&
     !streamUrl.includes("soundcloud.com/");
 
+  console.log("VOICE_DEBUG:", {
+    FORCE_VOICE,
+    hasSendVoice: typeof api.sendVoice === "function",
+    streamUrl,
+    isDirectAudio,
+  });
+
   return enqueueSend(async () => {
     if (FORCE_VOICE && typeof api.sendVoice === "function" && isDirectAudio) {
       const candidates = [
