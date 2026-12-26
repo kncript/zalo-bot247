@@ -9,7 +9,7 @@ const DEDUP_TTL_MS = 60000;
 const MENU_TTL_MS = 120000; // 2 phút để chọn số
 const SOUNDCLOUD_CLIENT_ID = process.env.SOUNDCLOUD_CLIENT_ID || "";
 const SOUNDCLOUD_STREAM_PROXY = process.env.SOUNDCLOUD_STREAM_PROXY || ""; // tùy chọn: https://.../stream?url=
-const FORCE_VOICE = process.env.FORCE_VOICE === "1"; // mặc định tắt để Android/iOS luôn nghe được qua link dự phòng
+const FORCE_VOICE = process.env.FORCE_VOICE === "1";
 
 const ALLOWED_THREADS = (process.env.ALLOWED_THREADS || "")
   .split(",")
@@ -286,11 +286,16 @@ async function playTrackBySelection(api, message, track) {
 
   const threadId = getThreadId(message);
   const type = getThreadType(message);
-  const streamUrl = await resolveStreamUrl(track);
   const quote = buildQuote(message);
+  const streamUrl = await resolveStreamUrl(track);
+
+  const isDirectAudio =
+    typeof streamUrl === "string" &&
+    streamUrl.startsWith("http") &&
+    !streamUrl.includes("soundcloud.com/");
 
   return enqueueSend(async () => {
-    if (FORCE_VOICE && typeof api.sendVoice === "function" && streamUrl) {
+    if (FORCE_VOICE && typeof api.sendVoice === "function" && isDirectAudio) {
       const candidates = [
         { voiceUrl: streamUrl },
         { url: streamUrl },
@@ -299,17 +304,16 @@ async function playTrackBySelection(api, message, track) {
 
       for (const payload of candidates) {
         try {
-          await api.sendVoice(payload, threadId, type);
-          break;
+          return await api.sendVoice(payload, threadId, type);
         } catch (err) {
-          console.error("Loi sendVoice mobile:", err?.message || err);
+          console.error("Loi sendVoice:", err?.message || err);
         }
       }
     }
 
     return api.sendMessage(
       {
-        msg: `Dang phat: ${track.title} - ${track.artist}\n${track.permalinkUrl || streamUrl}`,
+        msg: `Khong gui duoc ghi am bai "${track.title}". Link: ${track.permalinkUrl || streamUrl}`,
         quote,
       },
       threadId,
