@@ -9,9 +9,8 @@ const ALLOWED_THREADS = (process.env.ALLOWED_THREADS || "")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const pendingSelections = new Map(); // threadId -> tracks[]
+const pendingSelections = new Map();
 
-// Giữ web server nhỏ để Render giữ cổng sống
 http
   .createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -37,6 +36,19 @@ function isDirectAudioUrl(url) {
   return true;
 }
 
+function extractThreadId(msg) {
+  return String(msg?.threadId || msg?.data?.idTo || msg?.data?.uidFrom || "").trim();
+}
+
+function extractContent(msg) {
+  const raw = msg?.data?.content;
+  if (typeof raw === "string") return raw.trim();
+  if (raw && typeof raw === "object") {
+    return String(raw.title || raw.text || raw.msg || "").trim();
+  }
+  return "";
+}
+
 async function searchSoundCloud(query) {
   if (!SOUNDCLOUD_CLIENT_ID) {
     throw new Error("Thieu SOUNDCLOUD_CLIENT_ID");
@@ -49,7 +61,6 @@ async function searchSoundCloud(query) {
   const data = await res.json();
   const tracks = Array.isArray(data?.collection) ? data.collection : [];
 
-  // Ưu tiên bài có progressive lên trước nhưng vẫn giữ HLS để khỏi rỗng danh sách
   const hasProgressive = (t) =>
     Array.isArray(t?.media?.transcodings) &&
     t.media.transcodings.some((x) => x?.format?.protocol === "progressive");
@@ -74,32 +85,42 @@ async function resolveStreamUrl(track) {
   return json?.url || null;
 }
 
-async function sendMessageSafe(api, threadId, msg) {
-  if (typeof api.sendMessage === "function") {
-    return api.sendMessage(msg, threadId);
+async function sendMessageSafe(api, threadId, msg, threadType) {
+  if (typeof api.sendMessage !== "function") return;
+  try {
+    return await api.sendMessage(msg, threadId, threadType);
+  } catch (_) {
+    return await api.sendMessage(msg, threadId);
   }
 }
 
-async function sendVoiceSafe(api, threadId, streamUrl) {
+async function sendVoiceSafe(api, threadId, streamUrl, threadType) {
   if (typeof api.sendVoice !== "function") {
     throw new Error("zca-js khong ho tro sendVoice");
   }
-  // Thử các chữ ký phổ biến của zca-js
   try {
-    return await api.sendVoice({ threadId, voiceUrl: streamUrl });
+    return await api.sendVoice({ threadId, voiceUrl: streamUrl }, threadType);
   } catch (_) {
-    return await api.sendVoice(streamUrl, threadId);
+    try {
+      return await api.sendVoice({ threadId, voiceUrl: streamUrl });
+    } catch (_) {
+      return await api.sendVoice(streamUrl, threadId);
+    }
   }
 }
 
-async function sendMp3FileSafe(api, threadId, track, streamUrl) {
+async function sendMp3FileSafe(api, threadId, track, streamUrl, threadType) {
   const safeName = `${(track?.title || "audio").replace(/[\\/:*?"<>|]/g, "_")}.mp3`;
 
   if (typeof api.sendFile === "function") {
     try {
-      return await api.sendFile({ threadId, fileUrl: streamUrl, fileName: safeName });
+      return await api.sendFile({ threadId, fileUrl: streamUrl, fileName: safeName }, threadType);
     } catch (_) {
-      return await api.sendFile(threadId, streamUrl, safeName);
+      try {
+        return await api.sendFile({ threadId, fileUrl: streamUrl, fileName: safeName });
+      } catch (_) {
+        return await api.sendFile(threadId, streamUrl, safeName);
+      }
     }
   }
 
@@ -110,7 +131,7 @@ async function sendMp3FileSafe(api, threadId, track, streamUrl) {
   throw new Error("Ban zca-js hien tai khong co ham gui file MP3");
 }
 
-async function deliverTrack(api, threadId, track) {
+async function deliverTrack(api, threadId, track, threadType) {
   const streamUrl = await resolveStreamUrl(track);
   const canTryVoice = FORCE_VOICE && typeof api.sendVoice === "function" && isDirectAudioUrl(streamUrl);
 
@@ -121,31 +142,29 @@ async function deliverTrack(api, threadId, track) {
     canTryVoice,
   });
 
-  // 1. Ghi âm (chỉ khi không phải .m3u8)
   if (canTryVoice) {
     try {
-      await sendVoiceSafe(api, threadId, streamUrl);
+      await sendVoiceSafe(api, threadId, streamUrl, threadType);
       return;
     } catch (err) {
       console.log("sendVoice loi, thu gui MP3:", err?.message || err);
     }
   }
 
-  // 2. File MP3 trực tiếp (nếu có luồng audio tĩnh)
   if (isDirectAudioUrl(streamUrl)) {
     try {
-      await sendMp3FileSafe(api, threadId, track, streamUrl);
+      await sendMp3FileSafe(api, threadId, track, streamUrl, threadType);
       return;
     } catch (err) {
       console.log("sendMp3 loi:", err?.message || err);
     }
   }
 
-  // 3. Chỉ có HLS (.m3u8) -> báo rõ thay vì ép ghi âm gây kẹt trên mobile
   await sendMessageSafe(
     api,
     threadId,
-    `Bài "${track?.title || "Unknown"}" chỉ có luồng HLS (.m3u8), chưa có file MP3 trực tiếp nên không gửi ghi âm/MP3 được.`
+    `Bài "${track?.title || "Unknown"}" chỉ có luồng HLS (.m3u8), chưa có file MP3 trực tiếp nên không gửi ghi âm/MP3 được.`,
+    threadType
   );
 }
 
@@ -169,34 +188,44 @@ async function main() {
 
   api.listener.on("message", async (msg) => {
     try {
-      const threadId = String(msg?.threadId || "");
-      const content = String(msg?.data?.content || "").trim();
-      if (!threadId || !content || !isAllowedThread(threadId)) return;
+      const threadId = extractThreadId(msg);
+      const threadType = msg?.type;
+      const content = extractContent(msg);
 
-      console.log(`MSG_THREAD: ${threadId} TYPE: ${msg?.type}`);
+      console.log("RAW_MSG:", {
+        threadId,
+        type: threadType,
+        allowed: isAllowedThread(threadId),
+        content,
+      });
 
-      // Chọn số 1-5 từ danh sách đã tìm
+      if (!threadId || !content) return;
+
+      if (!isAllowedThread(threadId)) {
+        console.log("DROP_BY_ALLOWED_THREADS:", threadId, "ALLOWED:", ALLOWED_THREADS);
+        return;
+      }
+
       if (/^[1-5]$/.test(content) && pendingSelections.has(threadId)) {
         const list = pendingSelections.get(threadId);
         const track = list[Number(content) - 1];
         if (!track) return;
-        await sendMessageSafe(api, threadId, `Đang xử lý: ${track.title}...`);
-        await deliverTrack(api, threadId, track);
+        await sendMessageSafe(api, threadId, `Đang xử lý: ${track.title}...`, threadType);
+        await deliverTrack(api, threadId, track, threadType);
         return;
       }
 
-      // Lệnh tìm nhạc: /nhac <tên bài>
       if (content.toLowerCase().startsWith("/nhac ")) {
         const query = content.slice(6).trim();
         if (!query) return;
         const tracks = await searchSoundCloud(query);
         if (tracks.length === 0) {
-          await sendMessageSafe(api, threadId, "Không tìm thấy bài phù hợp.");
+          await sendMessageSafe(api, threadId, "Không tìm thấy bài phù hợp.", threadType);
           return;
         }
         pendingSelections.set(threadId, tracks);
         const lines = tracks.map((t, i) => `${i + 1}. ${t.title} (${t.user?.username || "?"})`);
-        await sendMessageSafe(api, threadId, `Chọn 1-5:\n${lines.join("\n")}`);
+        await sendMessageSafe(api, threadId, `Chọn 1-5:\n${lines.join("\n")}`, threadType);
       }
     } catch (err) {
       console.error("Listener error:", err?.message || err);
