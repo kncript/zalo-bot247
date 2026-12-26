@@ -223,7 +223,7 @@ async function searchSoundCloud(query, limit = 5) {
   const tracks = Array.isArray(data?.collection) ? data.collection : [];
 
   return tracks.slice(0, limit).map((t) => {
-    const transcodings = t?.media?.transcodings || [];
+    const transcodings = Array.isArray(t?.media?.transcodings) ? t.media.transcodings : [];
     const progressive = transcodings.find((x) => x?.format?.protocol === "progressive");
     const chosen = progressive || transcodings[0] || null;
 
@@ -233,26 +233,55 @@ async function searchSoundCloud(query, limit = 5) {
       durationMs: t?.duration || 0,
       permalinkUrl: t?.permalink_url || "",
       transcodingUrl: chosen?.url || "",
+      transcodings,
     };
   });
 }
 
-async function resolveStreamUrl(track) {
+async function resolveProgressiveOrProxy(track) {
   if (SOUNDCLOUD_STREAM_PROXY && track.permalinkUrl) {
     return `${SOUNDCLOUD_STREAM_PROXY}${encodeURIComponent(track.permalinkUrl)}`;
   }
 
-  if (!track.transcodingUrl || !SOUNDCLOUD_CLIENT_ID) {
+  const candidates = Array.isArray(track.transcodings) ? track.transcodings : [];
+  const progressive = candidates.find((x) => x?.format?.protocol === "progressive");
+  const chosen = progressive || (track.transcodingUrl ? { url: track.transcodingUrl } : null);
+
+  if (!chosen?.url || !SOUNDCLOUD_CLIENT_ID) {
     return track.permalinkUrl;
   }
 
-  const sep = track.transcodingUrl.includes("?") ? "&" : "?";
-  const url = `${track.transcodingUrl}${sep}client_id=${encodeURIComponent(SOUNDCLOUD_CLIENT_ID)}`;
-  const res = await fetch(url);
+  const sep = chosen.url.includes("?") ? "&" : "?";
+  const res = await fetch(`${chosen.url}${sep}client_id=${encodeURIComponent(SOUNDCLOUD_CLIENT_ID)}`);
   if (!res.ok) return track.permalinkUrl;
 
   const data = await res.json();
   return data?.url || track.permalinkUrl;
+}
+
+async function fetchAudioBuffer(url, maxBytes = 15 * 1024 * 1024) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`Audio HTTP ${res.status}`);
+
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    if (contentType.includes("mpegurl") || url.includes(".m3u8")) {
+      throw new Error("Stream la HLS (.m3u8), bo qua sendVoice");
+    }
+
+    const len = Number(res.headers.get("content-length") || 0);
+    if (len > maxBytes) throw new Error("File qua lon cho Render Free");
+
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength === 0 || arr.byteLength > maxBytes) {
+      throw new Error("Buffer rong hoac vuot gioi han");
+    }
+    return Buffer.from(arr);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function sendSoundCloudMenu(api, message, query) {
@@ -287,46 +316,63 @@ async function playTrackBySelection(api, message, track) {
   const threadId = getThreadId(message);
   const type = getThreadType(message);
   const quote = buildQuote(message);
-  const streamUrl = await resolveStreamUrl(track);
+  const streamUrl = await resolveProgressiveOrProxy(track);
 
-  const isDirectAudio =
+  const canTryVoice =
+    FORCE_VOICE &&
+    typeof api.sendVoice === "function" &&
     typeof streamUrl === "string" &&
     streamUrl.startsWith("http") &&
-    !streamUrl.includes("soundcloud.com/");
+    !streamUrl.includes("soundcloud.com/") &&
+    !streamUrl.includes(".m3u8");
 
   console.log("VOICE_DEBUG:", {
     FORCE_VOICE,
     hasSendVoice: typeof api.sendVoice === "function",
     streamUrl,
-    isDirectAudio,
+    canTryVoice,
   });
 
-  return enqueueSend(async () => {
-    if (FORCE_VOICE && typeof api.sendVoice === "function" && isDirectAudio) {
-      const candidates = [
-        { voiceUrl: streamUrl },
-        { url: streamUrl },
-        { audioUrl: streamUrl },
-      ];
+  let voiceSent = false;
 
-      for (const payload of candidates) {
-        try {
-          return await api.sendVoice(payload, threadId, type);
-        } catch (err) {
-          console.error("Loi sendVoice:", err?.message || err);
+  if (canTryVoice) {
+    try {
+      const audioBuf = await fetchAudioBuffer(streamUrl);
+      await enqueueSend(async () => {
+        const payloads = [
+          { voice: audioBuf },
+          { audio: audioBuf },
+          { voiceUrl: streamUrl },
+        ];
+        let lastErr;
+        for (const p of payloads) {
+          try {
+            await api.sendVoice(p, threadId, type);
+            voiceSent = true;
+            return;
+          } catch (e) {
+            lastErr = e;
+          }
         }
-      }
+        throw lastErr || new Error("sendVoice that bai");
+      });
+    } catch (err) {
+      console.error("Loi voice mobile (fallback link):", err?.message || err);
     }
+  }
 
-    return api.sendMessage(
-      {
-        msg: `Khong gui duoc ghi am bai "${track.title}". Link: ${track.permalinkUrl || streamUrl}`,
-        quote,
-      },
-      threadId,
-      type
+  if (!voiceSent) {
+    await enqueueSend(() =>
+      api.sendMessage(
+        {
+          msg: `Dang phat (link): ${track.title} - ${track.artist}\n${track.permalinkUrl || streamUrl}`,
+          quote,
+        },
+        threadId,
+        type
+      )
     );
-  });
+  }
 }
 
 function buildCommandReply(content) {
