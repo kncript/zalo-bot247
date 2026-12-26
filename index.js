@@ -1,184 +1,313 @@
-const express = require("express");
-const { Zalo } = require("zca-js");
+const http = require("http");
+const { Zalo, ThreadType } = require("zca-js");
 
-const app = express();
-const PORT = process.env.PORT || 3000;
-
-let botStatus = "starting";
-let authBlocked = false;
-
-app.get("/", (req, res) => {
-  res.status(authBlocked ? 503 : 200).send(`Bot status: ${botStatus}`);
-});
-
-app.listen(PORT, () => {
-  console.log(`Web server dang chay tai cong ${PORT}`);
-});
-
-function parseCookie(raw) {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch (err) {
-    console.error("ZALO_COOKIE khong phai JSON hop le:", err.message);
-    return null;
-  }
-}
-
-const cookie = parseCookie(process.env.ZALO_COOKIE);
-const imei = process.env.ZALO_IMEI;
-const userAgent = process.env.ZALO_USER_AGENT;
+const PORT = process.env.PORT || 10000;
+const PREFIX = "!";
+const COOLDOWN_MS = 15000;
+const MAX_PER_HOUR = 20;
+const MAX_CONCURRENT_SENDS = 2;
+const MIN_GAP_MS = 600;
+const DEDUP_TTL_MS = 60000;
 
 const ALLOWED_THREADS = (process.env.ALLOWED_THREADS || "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const PREFIX = "!";
-const COOLDOWN_MS = 15000;
-const MAX_REPLIES_PER_HOUR = 20;
-const MIN_DELAY_MS = 1800;
-const MAX_DELAY_MS = 4200;
+// HTTP server giữ port mở cho Render Web Service & UptimeRobot
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("OK");
+});
 
-const lastReplyAt = new Map();
-const replyTimestamps = [];
-const processedMsgIds = new Set();
-let isSending = false;
-let authFailCount = 0;
+server.listen(PORT, () => {
+  console.log(`Web server dang chay tai cong ${PORT}`);
+});
+
+let apiRef = null;
+let authBlocked = false;
+
+// Hàng đợi gửi tin có giới hạn đồng thời (không khóa toàn cục 1 người/lúc)
+const sendQueue = [];
+let activeSends = 0;
+let lastSendAt = 0;
+
+// Chống trùng message tạm thời
+const seenMessages = new Map();
+
+// Cooldown & rate-limit theo từng người trong từng thread
+const userCooldown = new Map();
+const userHourlyHits = new Map();
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function enqueueSend(task) {
+  return new Promise((resolve, reject) => {
+    sendQueue.push({ task, resolve, reject });
+    drainQueue();
+  });
+}
+
+async function drainQueue() {
+  if (activeSends >= MAX_CONCURRENT_SENDS || sendQueue.length === 0) return;
+
+  const { task, resolve, reject } = sendQueue.shift();
+  activeSends++;
+
+  try {
+    const now = Date.now();
+    const wait = Math.max(0, MIN_GAP_MS - (now - lastSendAt));
+    if (wait > 0) await sleep(wait);
+    lastSendAt = Date.now();
+
+    const result = await task();
+    resolve(result);
+  } catch (err) {
+    reject(err);
+  } finally {
+    activeSends--;
+    drainQueue();
+  }
+}
 
 function isAuthError(err) {
   const msg = String(err?.message || err || "").toLowerCase();
-  return [
-    "cookie",
-    "auth",
-    "login",
-    "expired",
-    "checkpoint",
-    "unauthorize",
-    "session",
-    "401",
-    "403"
-  ].some((k) => msg.includes(k));
+  return (
+    msg.includes("cookie") ||
+    msg.includes("imei") ||
+    msg.includes("unauthenticated") ||
+    msg.includes("unauthorized") ||
+    msg.includes("401") ||
+    msg.includes("403") ||
+    msg.includes("login")
+  );
 }
 
-function stopBotSafely(api, reason) {
-  if (authBlocked) return;
-  authBlocked = true;
-  botStatus = `stopped: ${reason}`;
-  console.error("DUNG BOT KHAN CAP:", reason);
-  try {
-    api?.listener?.stop?.();
-  } catch (_) {}
+function getThreadId(message) {
+  return String(
+    message?.threadId ??
+      message?.data?.idTo ??
+      message?.data?.uidFrom ??
+      ""
+  );
 }
 
-function randomDelay() {
-  return Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1)) + MIN_DELAY_MS;
+function getSenderId(message) {
+  return String(
+    message?.data?.uidFrom ??
+      message?.senderId ??
+      message?.authorId ??
+      ""
+  );
 }
 
-function canReply(threadId) {
-  if (authBlocked) return false;
+function getThreadType(message) {
+  if (message?.type !== undefined && message?.type !== null) {
+    return message.type;
+  }
+  return ThreadType?.Group ?? 1;
+}
+
+function getContent(message) {
+  const raw = message?.data?.content;
+  if (typeof raw === "string") return raw.trim();
+  if (raw && typeof raw.title === "string") return raw.title.trim();
+  return "";
+}
+
+function getMsgKey(message) {
+  const d = message?.data || {};
+  const id = d.msgId || d.cliMsgId || "";
+  if (id) return `${getThreadId(message)}:${id}`;
+  return `${getThreadId(message)}:${getSenderId(message)}:${d.ts || ""}:${getContent(message)}`;
+}
+
+function isDuplicate(message) {
   const now = Date.now();
+  for (const [k, exp] of seenMessages.entries()) {
+    if (exp <= now) seenMessages.delete(k);
+  }
+  const key = getMsgKey(message);
+  if (seenMessages.has(key)) return true;
+  seenMessages.set(key, now + DEDUP_TTL_MS);
+  return false;
+}
 
-  if (ALLOWED_THREADS.length > 0 && !ALLOWED_THREADS.includes(String(threadId))) {
+function isThreadAllowed(threadId) {
+  if (ALLOWED_THREADS.length === 0) return true;
+  return ALLOWED_THREADS.includes(String(threadId));
+}
+
+function checkRateLimit(threadId, senderId) {
+  const now = Date.now();
+  const key = `${threadId}:${senderId}`;
+
+  const lastCd = userCooldown.get(key) || 0;
+  if (now - lastCd < COOLDOWN_MS) {
     return false;
   }
 
-  const prev = lastReplyAt.get(threadId) || 0;
-  if (now - prev < COOLDOWN_MS) return false;
-
-  while (replyTimestamps.length > 0 && now - replyTimestamps[0] > 3600000) {
-    replyTimestamps.shift();
+  const windowStart = now - 3600 * 1000;
+  const hits = (userHourlyHits.get(key) || []).filter((t) => t > windowStart);
+  if (hits.length >= MAX_PER_HOUR) {
+    userHourlyHits.set(key, hits);
+    return false;
   }
-  if (replyTimestamps.length >= MAX_REPLIES_PER_HOUR) return false;
 
+  hits.push(now);
+  userHourlyHits.set(key, hits);
+  userCooldown.set(key, now);
   return true;
 }
 
+function buildQuote(message) {
+  const d = message?.data || {};
+  if (!d.msgId && !d.cliMsgId) return undefined;
+  return {
+    content: getContent(message),
+    msgId: d.msgId,
+    cliMsgId: d.cliMsgId,
+    uidFrom: d.uidFrom,
+    ts: d.ts,
+    msgType: d.msgType,
+    propertyExt: d.propertyExt,
+  };
+}
+
+async function replyToMessage(api, message, text) {
+  if (authBlocked) return;
+
+  const threadId = getThreadId(message);
+  const type = getThreadType(message);
+  const quote = buildQuote(message);
+
+  return enqueueSend(async () => {
+    // Ưu tiên quote/reply đúng tin nhắn; fallback nếu bản zca-js dùng chữ ký khác
+    try {
+      if (typeof api.reply === "function") {
+        return await api.reply(text, message, threadId, type);
+      }
+      if (quote) {
+        return await api.sendMessage({ msg: text, quote }, threadId, type);
+      }
+      return await api.sendMessage(text, threadId, type);
+    } catch (err) {
+      if (quote) {
+        return await api.sendMessage(text, threadId, type);
+      }
+      throw err;
+    }
+  });
+}
+
+function buildCommandReply(content) {
+  const cmd = content.slice(PREFIX.length).trim().toLowerCase().split(/\s+/)[0];
+  if (cmd === "ping") return "Pong.";
+  if (cmd === "help") {
+    return [
+      "Danh sach lenh:",
+      "!ping - Kiem tra bot",
+      "!help - Xem tro giup",
+    ].join("\n");
+  }
+  return null;
+}
+
+function parseEnvCookie() {
+  const raw = process.env.ZALO_COOKIE;
+  if (!raw) throw new Error("Thieu ZALO_COOKIE");
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error("ZALO_COOKIE phai la mang JSON");
+  }
+  return { cookies: parsed };
+}
+
 async function startBot() {
-  if (!cookie || !imei || !userAgent) {
-    botStatus = "missing_env";
-    console.error("Thieu ZALO_COOKIE, ZALO_IMEI hoac ZALO_USER_AGENT.");
-    return;
+  const imei = process.env.ZALO_IMEI;
+  const userAgent = process.env.ZALO_USER_AGENT;
+
+  if (!imei || !userAgent) {
+    console.error("Thieu ZALO_IMEI hoac ZALO_USER_AGENT");
+    process.exit(1);
+  }
+
+  let cookiePayload;
+  try {
+    cookiePayload = parseEnvCookie();
+  } catch (err) {
+    console.error("Loi ZALO_COOKIE:", err.message);
+    process.exit(1);
   }
 
   const zalo = new Zalo({
     selfListen: false,
-    checkUpdate: false
+    checkUpdate: false,
+    logging: false,
   });
 
+  let api;
   try {
-    const api = await zalo.login({ cookie, imei, userAgent });
-    botStatus = "online";
-    console.log("Dang nhap Zalo thanh cong.");
-
-    api.listener.on("message", async (message) => {
-      console.log("MSG_THREAD:", message.threadId, "TYPE:", message.type);
-      if (authBlocked) return;
-
-      const msgId = message?.data?.msgId;
-      if (msgId) {
-        if (processedMsgIds.has(msgId)) return;
-        processedMsgIds.add(msgId);
-        if (processedMsgIds.size > 500) {
-          const first = processedMsgIds.values().next().value;
-          processedMsgIds.delete(first);
-        }
-      }
-
-      const rawContent = message?.data?.content;
-      if (typeof rawContent !== "string") return;
-      const text = rawContent.trim();
-      if (!text.startsWith(PREFIX)) return;
-
-      const threadId = message.threadId;
-      if (!canReply(threadId) || isSending) return;
-
-      const cmd = text.slice(PREFIX.length).toLowerCase();
-      let reply = null;
-      if (cmd === "ping") reply = "Pong.";
-      if (cmd === "help") reply = "Lenh ho tro: !ping, !help";
-      if (!reply) return;
-
-      isSending = true;
-      try {
-        await new Promise((r) => setTimeout(r, randomDelay()));
-        await api.sendMessage({ msg: reply }, threadId, message.type);
-
-        authFailCount = 0;
-        const now = Date.now();
-        lastReplyAt.set(threadId, now);
-        replyTimestamps.push(now);
-      } catch (sendErr) {
-        console.error("Loi gui tin:", sendErr?.message || sendErr);
-        if (isAuthError(sendErr)) {
-          authFailCount += 1;
-          if (authFailCount >= 2) {
-            stopBotSafely(api, "auth_or_checkpoint_on_send");
-          }
-        }
-      } finally {
-        isSending = false;
-      }
+    api = await zalo.login({
+      cookie: cookiePayload.cookies,
+      imei,
+      userAgent,
     });
-
-    if (typeof api.listener.on === "function") {
-      api.listener.on("error", (err) => {
-        console.error("Listener error:", err?.message || err);
-        if (isAuthError(err)) {
-          stopBotSafely(api, "listener_auth_error");
-        }
-      });
-    }
-
-    api.listener.start();
   } catch (err) {
     console.error("Loi dang nhap:", err?.message || err);
     if (isAuthError(err)) {
-      stopBotSafely(null, "login_failed");
-    } else {
-      botStatus = "login_error";
+      authBlocked = true;
+      console.error("DUNG BOT KHAN CAP: Loi xac thuc.");
     }
+    process.exit(1);
   }
+
+  apiRef = api;
+  console.log("Dang nhap Zalo thanh cong.");
+
+  api.listener.on("message", (message) => {
+    if (authBlocked) return;
+    if (!message || message.isSelf) return;
+    if (isDuplicate(message)) return;
+
+    const threadId = getThreadId(message);
+    const senderId = getSenderId(message);
+    const content = getContent(message);
+
+    console.log("MSG_THREAD:", threadId, "TYPE:", getThreadType(message));
+
+    if (!isThreadAllowed(threadId)) return;
+    if (!content.startsWith(PREFIX)) return;
+
+    const replyText = buildCommandReply(content);
+    if (!replyText) return;
+
+    if (!checkRateLimit(threadId, senderId)) return;
+
+    replyToMessage(api, message, replyText).catch((err) => {
+      console.error("Loi gui tin:", err?.message || err);
+      if (isAuthError(err)) {
+        authBlocked = true;
+        console.error("DUNG BOT KHAN CAP: Loi xac thuc khi gui tin.");
+      }
+    });
+  });
+
+  api.listener.on("error", (err) => {
+    const msg = String(err?.message || err || "");
+    console.error("ERROR", msg);
+    if (msg.includes("Another connection is opened")) {
+      authBlocked = true;
+      console.error("DUNG BOT KHAN CAP: Xung dot ket noi Zalo.");
+    }
+  });
+
+  api.listener.start();
 }
 
-startBot();
+startBot().catch((err) => {
+  console.error("Loi khoi tao:", err?.message || err);
+  process.exit(1);
+});
