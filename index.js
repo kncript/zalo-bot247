@@ -1,10 +1,13 @@
 const http = require("http");
-const { Zalo, ThreadType } = require("zca-js");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const { Zalo, ThreadType, Reactions } = require("zca-js");
 
 const PORT = process.env.PORT || 10000;
 const PREFIX = "!";
-const MAX_CONCURRENT_SENDS = 3; // tăng nhẹ để trả lời song song mượt hơn
-const MIN_GAP_MS = 100;         // giãn cách siêu nhỏ để tránh nghẽn socket (có thể đặt 0)
+const MAX_CONCURRENT_SENDS = 3;
+const MIN_GAP_MS = 100;
 const DEDUP_TTL_MS = 60000;
 
 const ALLOWED_THREADS = (process.env.ALLOWED_THREADS || "")
@@ -148,6 +151,25 @@ function buildQuote(message) {
   };
 }
 
+async function reactToMessage(api, message, icon = Reactions?.LIKE ?? "/-strong") {
+  if (authBlocked) return;
+  if (typeof api.addReaction !== "function") return;
+
+  const d = message?.data || {};
+  if (!d.msgId || !d.cliMsgId) return;
+
+  const destination = {
+    data: {
+      msgId: String(d.msgId),
+      cliMsgId: String(d.cliMsgId),
+    },
+    threadId: getThreadId(message),
+    type: getThreadType(message),
+  };
+
+  return enqueueSend(() => api.addReaction(icon, destination));
+}
+
 async function replyToMessage(api, message, text) {
   if (authBlocked) return;
 
@@ -173,6 +195,70 @@ async function replyToMessage(api, message, text) {
   });
 }
 
+async function searchSong(query) {
+  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&limit=1`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Search HTTP ${res.status}`);
+  const data = await res.json();
+  const track = data?.results?.[0];
+  if (!track || !track.previewUrl) return null;
+
+  return {
+    title: track.trackName || query,
+    artist: track.artistName || "Unknown",
+    previewUrl: track.previewUrl,
+  };
+}
+
+async function downloadToTemp(url, filename) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Download HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  const filePath = path.join(os.tmpdir(), filename);
+  fs.writeFileSync(filePath, buf);
+  return filePath;
+}
+
+async function sendVoiceTrack(api, message, query) {
+  if (authBlocked) return;
+
+  const threadId = getThreadId(message);
+  const type = getThreadType(message);
+  const song = await searchSong(query);
+
+  if (!song) {
+    return replyToMessage(api, message, `Khong tim thay bai: ${query}`);
+  }
+
+  const safeName = `zalo_voice_${Date.now()}_${Math.random().toString(36).slice(2)}.m4a`;
+  let filePath = null;
+
+  try {
+    filePath = await downloadToTemp(song.previewUrl, safeName);
+
+    return await enqueueSend(async () => {
+      if (typeof api.sendVoice === "function") {
+        return await api.sendVoice({ voicePath: filePath, ttl: 0 }, threadId, type);
+      }
+      if (typeof api.sendAudio === "function") {
+        return await api.sendAudio(filePath, threadId, type);
+      }
+      return await api.sendMessage(
+        {
+          msg: `${song.title} - ${song.artist}\n${song.previewUrl}`,
+          quote: buildQuote(message),
+        },
+        threadId,
+        type
+      );
+    });
+  } finally {
+    if (filePath && fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  }
+}
+
 function buildCommandReply(content) {
   const cmd = content.slice(PREFIX.length).trim().toLowerCase().split(/\s+/)[0];
   if (cmd === "ping") return "Pong.";
@@ -181,6 +267,8 @@ function buildCommandReply(content) {
       "Danh sach lenh:",
       "!ping - Kiem tra bot",
       "!help - Xem tro giup",
+      "!music <ten bai> - Tim nhac va gui ghi am",
+      "!voice <ten bai> - Giong !music",
     ].join("\n");
   }
   return null;
@@ -251,8 +339,36 @@ async function startBot() {
     if (!isThreadAllowed(threadId)) return;
     if (!content.startsWith(PREFIX)) return;
 
+    const trimmed = content.slice(PREFIX.length).trim();
+    const lower = trimmed.toLowerCase();
+
+    if (lower.startsWith("music ") || lower.startsWith("voice ")) {
+      const query = trimmed.split(/\s+/).slice(1).join(" ").trim();
+      if (!query) {
+        replyToMessage(api, message, "Nhap ten bai: !music <ten bai>").catch(() => {});
+        return;
+      }
+
+      reactToMessage(api, message, Reactions?.LIKE ?? "/-strong").catch((err) => {
+        console.error("Loi tha reaction:", err?.message || err);
+      });
+
+      sendVoiceTrack(api, message, query).catch((err) => {
+        console.error("Loi gui ghi am:", err?.message || err);
+        if (isAuthError(err)) {
+          authBlocked = true;
+          console.error("DUNG BOT KHAN CAP: Loi xac thuc khi gui ghi am.");
+        }
+      });
+      return;
+    }
+
     const replyText = buildCommandReply(content);
     if (!replyText) return;
+
+    reactToMessage(api, message, Reactions?.LIKE ?? "/-strong").catch((err) => {
+      console.error("Loi tha reaction:", err?.message || err);
+    });
 
     replyToMessage(api, message, replyText).catch((err) => {
       console.error("Loi gui tin:", err?.message || err);
